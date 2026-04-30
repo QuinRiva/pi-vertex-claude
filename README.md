@@ -43,6 +43,7 @@ piv() {
 
 | Model | Context | Output |
 |-------|---------|--------|
+| `claude-opus-4-6` | 200K | 32K |
 | `claude-opus-4-5@20251101` | 200K | 32K |
 | `claude-opus-4-1@20250805` | 200K | 32K |
 | `claude-opus-4@20250514` | 200K | 32K |

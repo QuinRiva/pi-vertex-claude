@@ -55,13 +55,22 @@ import { parse as partialParse } from "partial-json";
 
 const VERTEX_CLAUDE_MODELS = [
 	{
+		id: "claude-opus-4-7",
+		name: "Claude Opus 4.7 (Vertex)",
+		reasoning: true,
+		input: ["text", "image"] as ("text" | "image")[],
+		cost: { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 },
+		contextWindow: 1000000,
+		maxTokens: 128000,
+	},
+	{
 		id: "claude-opus-4-6",
 		name: "Claude Opus 4.6 (Vertex)",
 		reasoning: true,
 		input: ["text", "image"] as ("text" | "image")[],
 		cost: { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 },
-		contextWindow: 200000,
-		maxTokens: 32000,
+		contextWindow: 1000000,
+		maxTokens: 128000,
 	},
 	{
 		id: "claude-opus-4-5@20251101",
@@ -443,27 +452,33 @@ export function streamVertexClaude(
 
 			// Handle thinking/reasoning
 			if (options?.reasoning && model.reasoning) {
-				const defaultBudgets: Record<string, number> = {
-					minimal: 1024,
-					low: 4096,
-					medium: 10240,
-					high: 20480,
-					xhigh: 32768,
-				};
-				const budgetKey = options.reasoning === "xhigh" ? "high" : options.reasoning;
-				const customBudget = options.thinkingBudgets?.[budgetKey as keyof typeof options.thinkingBudgets];
-				const thinkingBudget = customBudget ?? defaultBudgets[options.reasoning] ?? 10240;
+				// Opus 4.7+ uses adaptive thinking with output_config.effort
+				const usesAdaptiveThinking = model.id.startsWith("claude-opus-4-7");
+				if (usesAdaptiveThinking) {
+					(params as any).thinking = { type: "adaptive" };
+					(params as any).output_config = { effort: options.reasoning };
+				} else {
+					const defaultBudgets: Record<string, number> = {
+						minimal: 1024,
+						low: 4096,
+						medium: 10240,
+						high: 20480,
+						xhigh: 32768,
+					};
+					const budgetKey = options.reasoning === "xhigh" ? "high" : options.reasoning;
+					const customBudget = options.thinkingBudgets?.[budgetKey as keyof typeof options.thinkingBudgets];
+					const thinkingBudget = customBudget ?? defaultBudgets[options.reasoning] ?? 10240;
 
-				// Ensure max_tokens > thinking budget
-				const minOutputTokens = 1024;
-				if (params.max_tokens <= thinkingBudget) {
-					params.max_tokens = thinkingBudget + minOutputTokens;
+					const minOutputTokens = 1024;
+					if (params.max_tokens <= thinkingBudget) {
+						params.max_tokens = thinkingBudget + minOutputTokens;
+					}
+
+					params.thinking = {
+						type: "enabled",
+						budget_tokens: thinkingBudget,
+					};
 				}
-
-				params.thinking = {
-					type: "enabled",
-					budget_tokens: thinkingBudget,
-				};
 			}
 
 			// Start streaming
