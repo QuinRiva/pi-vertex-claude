@@ -452,10 +452,24 @@ export function streamVertexClaude(
 
 			// Handle thinking/reasoning
 			if (options?.reasoning && model.reasoning) {
-				// Opus 4.7+ uses adaptive thinking with output_config.effort
+				// Opus 4.7+ uses adaptive thinking with output_config.effort.
+				//
+				// Opus 4.7 silently changed the default of `thinking.display` from
+				// "summarized" (Opus 4.6) to "omitted". With "omitted":
+				//   - the API still emits `signature_delta` events (encrypted),
+				//   - but no `thinking_delta` events are streamed,
+				//   - and the final ThinkingBlock.thinking is always "".
+				// We force "summarized" so visible thinking text is restored
+				// (matching 4.6 behaviour), and so that streamed thinking deltas
+				// act as inline keep-alives that reduce upstream stream-idle
+				// timeouts on long generations. See:
+				//   https://github.com/anthropics/claude-agent-sdk-python/issues/831
+				//   https://github.com/anthropics/claude-code/issues/49619
+				// Override via VERTEX_CLAUDE_THINKING_DISPLAY ("summarized" | "omitted").
 				const usesAdaptiveThinking = model.id.startsWith("claude-opus-4-7");
 				if (usesAdaptiveThinking) {
-					(params as any).thinking = { type: "adaptive" };
+					const display = process.env.VERTEX_CLAUDE_THINKING_DISPLAY ?? "summarized";
+					(params as any).thinking = { type: "adaptive", display };
 					(params as any).output_config = { effort: options.reasoning };
 				} else {
 					const defaultBudgets: Record<string, number> = {
