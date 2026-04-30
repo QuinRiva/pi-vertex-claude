@@ -390,6 +390,10 @@ export function streamVertexClaude(
 			timestamp: Date.now(),
 		};
 
+		// Hoisted so the catch block below can reference them when reporting errors.
+		let idleAborted = false;
+		let idleTimeoutMs = Number(process.env.VERTEX_CLAUDE_IDLE_TIMEOUT_MS ?? 120_000);
+
 		try {
 			// Get project and region from environment
 			const projectInfo = resolveProjectId();
@@ -412,10 +416,22 @@ export function streamVertexClaude(
 			// Configure beta features for thinking and fine-grained streaming
 			const betaFeatures = ["fine-grained-tool-streaming-2025-05-14", "interleaved-thinking-2025-05-14"];
 
-			// Create AnthropicVertex client - uses Google ADC automatically
+			// Create AnthropicVertex client - uses Google ADC automatically.
+			//
+			// `timeout` is the per-request deadline (default 10 min). It applies
+			// to the whole streaming request, not per-event — for per-event idle
+			// detection see the watchdog below.
+			//
+			// `maxRetries: 0` disables the SDK's automatic retry-on-transient
+			// for streamed requests: when a 300k+ token prompt fails mid-stream
+			// we want to surface the error immediately, not silently re-pay the
+			// cache-write cost on a retry that will hit the same wall.
+			const requestTimeoutMs = Number(process.env.VERTEX_CLAUDE_REQUEST_TIMEOUT_MS ?? 600_000);
 			const client = new AnthropicVertex({
 				projectId: projectInfo.id,
 				region: region,
+				timeout: requestTimeoutMs,
+				maxRetries: 0,
 				defaultHeaders: {
 					"anthropic-beta": betaFeatures.join(","),
 				},
@@ -495,120 +511,159 @@ export function streamVertexClaude(
 				}
 			}
 
-			// Start streaming
-			const anthropicStream = client.messages.stream({ ...params }, { signal: options?.signal });
-			stream.push({ type: "start", partial: output });
+			// Start streaming.
+			//
+			// Idle-timeout watchdog: combine the caller's abort signal with our own,
+			// so we can fail fast and informatively if Vertex's SSE connection goes
+			// quiet for longer than VERTEX_CLAUDE_IDLE_TIMEOUT_MS (default 120s).
+			// This converts otherwise-indefinite hangs into a clean, actionable error
+			// (see anthropics/claude-code#49619 for the upstream stream-idle bug).
+			idleTimeoutMs = Number(process.env.VERTEX_CLAUDE_IDLE_TIMEOUT_MS ?? 120_000);
+			const idleController = new AbortController();
+			const userSignal = options?.signal;
+			if (userSignal) {
+				if (userSignal.aborted) idleController.abort();
+				else userSignal.addEventListener("abort", () => idleController.abort(), { once: true });
+			}
+			let lastEventAt = Date.now();
+			const idleTimer = setInterval(() => {
+				if (Date.now() - lastEventAt > idleTimeoutMs) {
+					idleAborted = true;
+					clearInterval(idleTimer);
+					idleController.abort();
+				}
+			}, 5_000);
 
 			type Block = (ThinkingContent | TextContent | (ToolCall & { partialJson: string })) & { index: number };
 			const blocks = output.content as Block[];
 
-			for await (const event of anthropicStream) {
-				if (event.type === "message_start") {
-					output.usage.input = event.message.usage.input_tokens || 0;
-					output.usage.output = event.message.usage.output_tokens || 0;
-					output.usage.cacheRead = (event.message.usage as any).cache_read_input_tokens || 0;
-					output.usage.cacheWrite = (event.message.usage as any).cache_creation_input_tokens || 0;
-					output.usage.totalTokens =
-						output.usage.input + output.usage.output + output.usage.cacheRead + output.usage.cacheWrite;
-					calculateCost(model, output.usage);
-				} else if (event.type === "content_block_start") {
-					if (event.content_block.type === "text") {
-						const block: Block = { type: "text", text: "", index: event.index };
-						output.content.push(block);
-						stream.push({ type: "text_start", contentIndex: output.content.length - 1, partial: output });
-					} else if (event.content_block.type === "thinking") {
-						const block: Block = {
-							type: "thinking",
-							thinking: "",
-							thinkingSignature: "",
-							index: event.index,
-						};
-						output.content.push(block);
-						stream.push({ type: "thinking_start", contentIndex: output.content.length - 1, partial: output });
-					} else if (event.content_block.type === "tool_use") {
-						const block: Block = {
-							type: "toolCall",
-							id: event.content_block.id,
-							name: event.content_block.name,
-							arguments: event.content_block.input as Record<string, any>,
-							partialJson: "",
-							index: event.index,
-						};
-						output.content.push(block);
-						stream.push({ type: "toolcall_start", contentIndex: output.content.length - 1, partial: output });
-					}
-				} else if (event.type === "content_block_delta") {
-					const index = blocks.findIndex((b) => b.index === event.index);
-					const block = blocks[index];
-					if (!block) continue;
+			try {
+				const anthropicStream = client.messages.stream({ ...params }, { signal: idleController.signal });
+				stream.push({ type: "start", partial: output });
 
-					if (event.delta.type === "text_delta" && block.type === "text") {
-						block.text += event.delta.text;
-						stream.push({ type: "text_delta", contentIndex: index, delta: event.delta.text, partial: output });
-					} else if (event.delta.type === "thinking_delta" && block.type === "thinking") {
-						block.thinking += event.delta.thinking;
-						stream.push({
-							type: "thinking_delta",
-							contentIndex: index,
-							delta: event.delta.thinking,
-							partial: output,
-						});
-					} else if (event.delta.type === "input_json_delta" && block.type === "toolCall") {
-						(block as any).partialJson += event.delta.partial_json;
-						block.arguments = parseStreamingJson((block as any).partialJson);
-						stream.push({
-							type: "toolcall_delta",
-							contentIndex: index,
-							delta: event.delta.partial_json,
-							partial: output,
-						});
-					} else if (event.delta.type === "signature_delta" && block.type === "thinking") {
-						block.thinkingSignature = (block.thinkingSignature || "") + (event.delta as any).signature;
-					}
-				} else if (event.type === "content_block_stop") {
-					const index = blocks.findIndex((b) => b.index === event.index);
-					const block = blocks[index];
-					if (!block) continue;
+				for await (const event of anthropicStream) {
+					lastEventAt = Date.now();
+					if (event.type === "message_start") {
+						output.usage.input = event.message.usage.input_tokens || 0;
+						output.usage.output = event.message.usage.output_tokens || 0;
+						output.usage.cacheRead = (event.message.usage as any).cache_read_input_tokens || 0;
+						output.usage.cacheWrite = (event.message.usage as any).cache_creation_input_tokens || 0;
+						output.usage.totalTokens =
+							output.usage.input + output.usage.output + output.usage.cacheRead + output.usage.cacheWrite;
+						calculateCost(model, output.usage);
+					} else if (event.type === "content_block_start") {
+						if (event.content_block.type === "text") {
+							const block: Block = { type: "text", text: "", index: event.index };
+							output.content.push(block);
+							stream.push({ type: "text_start", contentIndex: output.content.length - 1, partial: output });
+						} else if (event.content_block.type === "thinking") {
+							const block: Block = {
+								type: "thinking",
+								thinking: "",
+								thinkingSignature: "",
+								index: event.index,
+							};
+							output.content.push(block);
+							stream.push({ type: "thinking_start", contentIndex: output.content.length - 1, partial: output });
+						} else if (event.content_block.type === "tool_use") {
+							const block: Block = {
+								type: "toolCall",
+								id: event.content_block.id,
+								name: event.content_block.name,
+								arguments: event.content_block.input as Record<string, any>,
+								partialJson: "",
+								index: event.index,
+							};
+							output.content.push(block);
+							stream.push({ type: "toolcall_start", contentIndex: output.content.length - 1, partial: output });
+						}
+					} else if (event.type === "content_block_delta") {
+						const index = blocks.findIndex((b) => b.index === event.index);
+						const block = blocks[index];
+						if (!block) continue;
 
-					delete (block as any).index;
-					if (block.type === "text") {
-						stream.push({ type: "text_end", contentIndex: index, content: block.text, partial: output });
-					} else if (block.type === "thinking") {
-						stream.push({ type: "thinking_end", contentIndex: index, content: block.thinking, partial: output });
-					} else if (block.type === "toolCall") {
-						block.arguments = parseStreamingJson((block as any).partialJson);
-						delete (block as any).partialJson;
-						stream.push({ type: "toolcall_end", contentIndex: index, toolCall: block, partial: output });
+						if (event.delta.type === "text_delta" && block.type === "text") {
+							block.text += event.delta.text;
+							stream.push({ type: "text_delta", contentIndex: index, delta: event.delta.text, partial: output });
+						} else if (event.delta.type === "thinking_delta" && block.type === "thinking") {
+							block.thinking += event.delta.thinking;
+							stream.push({
+								type: "thinking_delta",
+								contentIndex: index,
+								delta: event.delta.thinking,
+								partial: output,
+							});
+						} else if (event.delta.type === "input_json_delta" && block.type === "toolCall") {
+							(block as any).partialJson += event.delta.partial_json;
+							block.arguments = parseStreamingJson((block as any).partialJson);
+							stream.push({
+								type: "toolcall_delta",
+								contentIndex: index,
+								delta: event.delta.partial_json,
+								partial: output,
+							});
+						} else if (event.delta.type === "signature_delta" && block.type === "thinking") {
+							block.thinkingSignature = (block.thinkingSignature || "") + (event.delta as any).signature;
+						}
+					} else if (event.type === "content_block_stop") {
+						const index = blocks.findIndex((b) => b.index === event.index);
+						const block = blocks[index];
+						if (!block) continue;
+
+						delete (block as any).index;
+						if (block.type === "text") {
+							stream.push({ type: "text_end", contentIndex: index, content: block.text, partial: output });
+						} else if (block.type === "thinking") {
+							stream.push({ type: "thinking_end", contentIndex: index, content: block.thinking, partial: output });
+						} else if (block.type === "toolCall") {
+							block.arguments = parseStreamingJson((block as any).partialJson);
+							delete (block as any).partialJson;
+							stream.push({ type: "toolcall_end", contentIndex: index, toolCall: block, partial: output });
+						}
+					} else if (event.type === "message_delta") {
+						if ((event.delta as any).stop_reason) {
+							output.stopReason = mapStopReason((event.delta as any).stop_reason);
+						}
+						// Update usage from message_delta
+						if ((event.usage as any).input_tokens != null) {
+							output.usage.input = (event.usage as any).input_tokens;
+						}
+						if ((event.usage as any).output_tokens != null) {
+							output.usage.output = (event.usage as any).output_tokens;
+						}
+						if ((event.usage as any).cache_read_input_tokens != null) {
+							output.usage.cacheRead = (event.usage as any).cache_read_input_tokens;
+						}
+						if ((event.usage as any).cache_creation_input_tokens != null) {
+							output.usage.cacheWrite = (event.usage as any).cache_creation_input_tokens;
+						}
+						output.usage.totalTokens =
+							output.usage.input + output.usage.output + output.usage.cacheRead + output.usage.cacheWrite;
+						calculateCost(model, output.usage);
 					}
-				} else if (event.type === "message_delta") {
-					if ((event.delta as any).stop_reason) {
-						output.stopReason = mapStopReason((event.delta as any).stop_reason);
-					}
-					// Update usage from message_delta
-					if ((event.usage as any).input_tokens != null) {
-						output.usage.input = (event.usage as any).input_tokens;
-					}
-					if ((event.usage as any).output_tokens != null) {
-						output.usage.output = (event.usage as any).output_tokens;
-					}
-					if ((event.usage as any).cache_read_input_tokens != null) {
-						output.usage.cacheRead = (event.usage as any).cache_read_input_tokens;
-					}
-					if ((event.usage as any).cache_creation_input_tokens != null) {
-						output.usage.cacheWrite = (event.usage as any).cache_creation_input_tokens;
-					}
-					output.usage.totalTokens =
-						output.usage.input + output.usage.output + output.usage.cacheRead + output.usage.cacheWrite;
-					calculateCost(model, output.usage);
 				}
+			} finally {
+				clearInterval(idleTimer);
 			}
 
-			if (options?.signal?.aborted) {
+			if (userSignal?.aborted) {
 				throw new Error("Request was aborted");
 			}
 
 			if (output.stopReason === "aborted" || output.stopReason === "error") {
-				throw new Error("An unknown error occurred");
+				const u = output.usage;
+				const last = output.content[output.content.length - 1] as any;
+				const lastInfo = last
+					? `lastBlock=${last.type}` +
+						(last.type === "text" ? `(${(last.text ?? "").length} chars)` : "") +
+						(last.type === "thinking" ? `(${(last.thinking ?? "").length} chars)` : "") +
+						(last.type === "toolCall" ? `(${last.name})` : "")
+					: "no content emitted";
+				throw new Error(
+					`Vertex stream ended with stopReason=${output.stopReason}; ` +
+						`tokens=${u.totalTokens} (in=${u.input}, out=${u.output}, cacheRead=${u.cacheRead}, cacheWrite=${u.cacheWrite}); ` +
+						`${lastInfo}`,
+				);
 			}
 
 			stream.push({ type: "done", reason: output.stopReason as "stop" | "length" | "toolUse", message: output });
@@ -617,7 +672,27 @@ export function streamVertexClaude(
 			// Clean up any index properties
 			for (const block of output.content) delete (block as any).index;
 			output.stopReason = options?.signal?.aborted ? "aborted" : "error";
-			output.errorMessage = error instanceof Error ? error.message : JSON.stringify(error);
+
+			let msg: string;
+			if (error instanceof Error) {
+				msg = error.message;
+				const anyErr = error as any;
+				if (anyErr.status) msg = `[HTTP ${anyErr.status}] ${msg}`;
+				const apiMsg = anyErr.error?.error?.message ?? anyErr.error?.message;
+				if (apiMsg && !msg.includes(String(apiMsg))) msg += ` :: ${apiMsg}`;
+				const reqId =
+					anyErr.headers?.["x-request-id"] ?? anyErr.headers?.["request-id"] ?? anyErr.request_id;
+				if (reqId) msg += ` (request-id=${reqId})`;
+			} else {
+				msg = JSON.stringify(error);
+			}
+			if (idleAborted && !options?.signal?.aborted) {
+				msg =
+					`Vertex stream idle for >${idleTimeoutMs}ms (likely upstream stream-idle-timeout; ` +
+					`see anthropics/claude-code#49619). Underlying error: ${msg}`;
+			}
+			msg += ` | usage: total=${output.usage.totalTokens}, blocks=${output.content.length}`;
+			output.errorMessage = msg;
 			stream.push({ type: "error", reason: output.stopReason, error: output });
 			stream.end();
 		}
