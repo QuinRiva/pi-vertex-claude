@@ -5,6 +5,55 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.5-quinriva.5] - 2026-07-06
+
+### Fixed
+
+- Cross-provider thinking-signature crash on mid-thread backend switch. A thread
+  run on first-party Anthropic (`anthropic`) accumulates `thinking` blocks whose
+  signatures validate only against that backend; switching the same thread to a
+  Vertex-hosted Claude (`google-vertex-claude`) and replaying that history had
+  Vertex reject the request before emitting any content (`stopReason=error`,
+  `blocks=0` — `Invalid \`signature\` in \`thinking\` block`). This is precisely
+  the failover path T3 Code's PiDriver exercises when it fails an overloaded
+  Anthropic turn over to the Vertex capacity pool. `transformMessages` already
+  carried the correct provenance rule (`isSameModel` = provider + api + model
+  id) and downgrades a foreign-backend thinking block to plain text, dropping
+  the unusable signature; this release adds explicit unit + live-Vertex
+  regression coverage for the anthropic→vertex replay so it cannot regress.
+
+## [0.1.5-quinriva.4] - 2026-07-02
+
+### Added
+
+- Support for Claude Fable 5 on Google Vertex AI (`claude-fable-5`). Fable 5
+  shares Opus 4.7/4.8's always-on adaptive-thinking semantics, so it routes
+  through the existing `output_config.effort` path (the `usesAdaptiveThinking`
+  test now matches `claude-fable-5`). 1M context / 128K output, $10-in / $50-out
+  per M tokens.
+
+## [0.1.5-quinriva.3] - 2026-05-29
+
+### Added
+
+- Support for Claude Opus 4.8 on Google Vertex AI (`claude-opus-4-8`).
+
+## [0.1.5-quinriva.2] - 2026-05-19
+
+### Fixed
+
+- Narrow retry for the intermittent Vertex-side 400
+  `\`thinking\` or \`redacted_thinking\` blocks in the latest assistant
+  message cannot be modified` that bricked Opus 4.7 forked subagent runs.
+  Verified empirically that the captured request body is structurally valid
+  (replays succeed via curl) — the error is a transient server-side
+  validation hiccup specific to Opus 4.7 extended thinking + tool/agent
+  replays. See e.g. anthropics/claude-code#52676. Retries are scoped to
+  this exact error string, only fire before any output tokens have been
+  emitted, and bound by `VERTEX_CLAUDE_THINKING_RETRY_MAX` (default 2,
+  250ms×N linear backoff). The SDK client still has `maxRetries: 0` so
+  genuine mid-stream failures continue to surface immediately.
+
 ## [0.1.3] - 2026-02-07
 
 ### Added

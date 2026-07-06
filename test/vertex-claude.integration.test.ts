@@ -26,15 +26,15 @@ describe.skipIf(!shouldRun)("Vertex Claude integration (ADC)", () => {
 
 	it("streams a response", async () => {
 		const model = {
-			id: "claude-3-5-haiku@20241022",
-			name: "Claude 3.5 Haiku (Vertex)",
+			id: "claude-opus-4-8",
+			name: "Claude Opus 4.8 (Vertex)",
 			api: "vertex-claude-api",
 			provider: "google-vertex-claude",
-			reasoning: false,
+			reasoning: true,
 			input: ["text"],
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 200000,
-			maxTokens: 8192,
+			contextWindow: 1000000,
+			maxTokens: 128000,
 		} as const;
 
 		const context = {
@@ -55,6 +55,59 @@ describe.skipIf(!shouldRun)("Vertex Claude integration (ADC)", () => {
 			}
 		}
 
+		expect(sawDone).toBe(true);
+	});
+
+	it("replays a history with an Anthropic-minted thinking signature without a 400", async () => {
+		// Regression for the cross-provider crash: history built on first-party
+		// Anthropic (thinking block + backend-specific signature), then replayed to
+		// Vertex. Before the transformMessages fix, Vertex rejected the request
+		// before emitting any content (stopReason=error, blocks=0). The foreign
+		// thinking block must be downgraded to plain text so this now completes.
+		const model = {
+			id: "claude-opus-4-8",
+			name: "Claude Opus 4.8 (Vertex)",
+			api: "vertex-claude-api",
+			provider: "google-vertex-claude",
+			reasoning: true,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 1000000,
+			maxTokens: 128000,
+		} as const;
+
+		const context = {
+			messages: [
+				{ role: "user", content: "What is 2 + 2? Think briefly." },
+				{
+					role: "assistant",
+					provider: "anthropic",
+					api: "anthropic-messages",
+					model: "claude-opus-4-8",
+					content: [
+						{
+							type: "thinking",
+							thinking: "2 + 2 is basic arithmetic; the sum is 4.",
+							thinkingSignature: "anthropic-minted-signature-invalid-for-vertex",
+						},
+						{ type: "text", text: "4." },
+					],
+				},
+				{ role: "user", content: "Now what is 3 + 3?" },
+			],
+		};
+
+		const stream = streamVertexClaude(model as any, context as any, { reasoning: "low", maxTokens: 512 });
+		let sawDone = false;
+		for await (const event of stream) {
+			if (event.type === "done") {
+				sawDone = true;
+				break;
+			}
+			if (event.type === "error") {
+				throw new Error(event.error.errorMessage || "Vertex Claude stream error");
+			}
+		}
 		expect(sawDone).toBe(true);
 	});
 });

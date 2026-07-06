@@ -18,7 +18,7 @@
  *   function piv
  *     set -x GOOGLE_CLOUD_PROJECT your-project-id
  *     set -x GOOGLE_CLOUD_LOCATION us-east5
- *     pi --provider google-vertex-claude --model claude-opus-4-5@20251101 $argv
+ *     pi --provider google-vertex-claude --model claude-opus-4-8 $argv
  *   end
  */
 
@@ -54,6 +54,24 @@ import { parse as partialParse } from "partial-json";
 // =============================================================================
 
 const VERTEX_CLAUDE_MODELS = [
+	{
+		id: "claude-fable-5",
+		name: "Claude Fable 5 (Vertex)",
+		reasoning: true,
+		input: ["text", "image"] as ("text" | "image")[],
+		cost: { input: 10, output: 50, cacheRead: 1, cacheWrite: 12.5 },
+		contextWindow: 1000000,
+		maxTokens: 128000,
+	},
+	{
+		id: "claude-opus-4-8",
+		name: "Claude Opus 4.8 (Vertex)",
+		reasoning: true,
+		input: ["text", "image"] as ("text" | "image")[],
+		cost: { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 },
+		contextWindow: 1000000,
+		maxTokens: 128000,
+	},
 	{
 		id: "claude-opus-4-7",
 		name: "Claude Opus 4.7 (Vertex)",
@@ -214,7 +232,197 @@ function convertContentBlocks(
 	return blocks;
 }
 
+// =============================================================================
+// transformMessages: ported verbatim from pi-ai's internal
+// dist/providers/transform-messages.js (v0.70.6). pi-ai does not expose this
+// helper in its public `exports` map, so we inline it here. Critical because:
+//   - Orphaned tool_use blocks (e.g. from a forked subagent session, where the
+//     parent's transcript ends with a tool_use that has no matching
+//     tool_result, or from an aborted/Ctrl-C'd stream) cause Anthropic to
+//     reject the request with "`tool_use` ids were found without `tool_result`
+//     blocks immediately after". This helper inserts synthetic
+//     {role:"toolResult", content:"No result provided", isError:true} stubs.
+//   - Errored/aborted assistant turns (stopReason === "error" | "aborted") are
+//     skipped entirely — replaying them produces malformed requests.
+//   - Cross-model thinking blocks (replaying Opus 4.6 thinking back to 4.7,
+//     etc.) are dropped, since redacted thinking is opaque/encrypted and
+//     model-locked.
+//   - Non-vision models get image blocks replaced with a placeholder text
+//     instead of dropped entirely (avoids empty user content).
+//   - Cross-provider tool call IDs get normalized via the optional callback.
+//
+// Keep this in sync with upstream pi-ai if behavior changes. Once Vertex Opus
+// 4.7 lands in pi-ai's official google-vertex provider, this whole extension
+// (and this inlined helper) can be retired.
+// =============================================================================
+
+const NON_VISION_USER_IMAGE_PLACEHOLDER = "(image omitted: model does not support images)";
+const NON_VISION_TOOL_IMAGE_PLACEHOLDER = "(tool image omitted: model does not support images)";
+
+function replaceImagesWithPlaceholder(content: any[], placeholder: string): any[] {
+	const result: any[] = [];
+	let previousWasPlaceholder = false;
+	for (const block of content) {
+		if (block.type === "image") {
+			if (!previousWasPlaceholder) {
+				result.push({ type: "text", text: placeholder });
+			}
+			previousWasPlaceholder = true;
+			continue;
+		}
+		result.push(block);
+		previousWasPlaceholder = block.text === placeholder;
+	}
+	return result;
+}
+
+function downgradeUnsupportedImages(messages: Message[], model: Model<Api>): Message[] {
+	if (model.input.includes("image")) {
+		return messages;
+	}
+	return messages.map((msg) => {
+		if (msg.role === "user" && Array.isArray(msg.content)) {
+			return {
+				...msg,
+				content: replaceImagesWithPlaceholder(msg.content as any[], NON_VISION_USER_IMAGE_PLACEHOLDER),
+			} as Message;
+		}
+		if (msg.role === "toolResult") {
+			return {
+				...msg,
+				content: replaceImagesWithPlaceholder(msg.content as any[], NON_VISION_TOOL_IMAGE_PLACEHOLDER),
+			} as Message;
+		}
+		return msg;
+	});
+}
+
+export function transformMessages(
+	messages: Message[],
+	model: Model<Api>,
+	normalizeToolCallId?: (id: string, model: Model<Api>, source: AssistantMessage) => string,
+): Message[] {
+	const toolCallIdMap = new Map<string, string>();
+	const imageAwareMessages = downgradeUnsupportedImages(messages, model);
+
+	// First pass: image downgrade, thinking blocks, tool call ID normalization
+	const transformed: Message[] = imageAwareMessages.map((msg) => {
+		if (msg.role === "user") return msg;
+
+		if (msg.role === "toolResult") {
+			const normalizedId = toolCallIdMap.get(msg.toolCallId);
+			if (normalizedId && normalizedId !== msg.toolCallId) {
+				return { ...msg, toolCallId: normalizedId };
+			}
+			return msg;
+		}
+
+		if (msg.role === "assistant") {
+			const assistantMsg = msg as AssistantMessage;
+			const isSameModel =
+				assistantMsg.provider === model.provider &&
+				assistantMsg.api === model.api &&
+				assistantMsg.model === model.id;
+
+			const transformedContent = assistantMsg.content.flatMap((block: any) => {
+				if (block.type === "thinking") {
+					// Redacted thinking is opaque encrypted content; only valid for the same model.
+					if (block.redacted) return isSameModel ? block : [];
+					// Same model: keep thinking blocks with signatures (needed for replay)
+					if (isSameModel && block.thinkingSignature) return block;
+					// Skip empty thinking blocks; convert others to plain text for cross-model.
+					if (!block.thinking || block.thinking.trim() === "") return [];
+					if (isSameModel) return block;
+					return { type: "text", text: block.thinking };
+				}
+				if (block.type === "text") {
+					if (isSameModel) return block;
+					return { type: "text", text: block.text };
+				}
+				if (block.type === "toolCall") {
+					const toolCall = block as ToolCall;
+					let normalizedToolCall: any = toolCall;
+					if (!isSameModel && (toolCall as any).thoughtSignature) {
+						normalizedToolCall = { ...toolCall };
+						delete normalizedToolCall.thoughtSignature;
+					}
+					if (!isSameModel && normalizeToolCallId) {
+						const normalizedId = normalizeToolCallId(toolCall.id, model, assistantMsg);
+						if (normalizedId !== toolCall.id) {
+							toolCallIdMap.set(toolCall.id, normalizedId);
+							normalizedToolCall = { ...normalizedToolCall, id: normalizedId };
+						}
+					}
+					return normalizedToolCall;
+				}
+				return block;
+			});
+
+			return { ...assistantMsg, content: transformedContent } as Message;
+		}
+
+		return msg;
+	});
+
+	// Second pass: insert synthetic empty tool_results for orphaned tool calls.
+	const result: Message[] = [];
+	let pendingToolCalls: ToolCall[] = [];
+	let existingToolResultIds = new Set<string>();
+
+	const insertSyntheticToolResults = () => {
+		if (pendingToolCalls.length > 0) {
+			for (const tc of pendingToolCalls) {
+				if (!existingToolResultIds.has(tc.id)) {
+					result.push({
+						role: "toolResult",
+						toolCallId: tc.id,
+						toolName: tc.name,
+						content: [{ type: "text", text: "No result provided" }],
+						isError: true,
+						timestamp: Date.now(),
+					} as unknown as Message);
+				}
+			}
+			pendingToolCalls = [];
+			existingToolResultIds = new Set();
+		}
+	};
+
+	for (let i = 0; i < transformed.length; i++) {
+		const msg = transformed[i];
+		if (msg.role === "assistant") {
+			insertSyntheticToolResults();
+			const assistantMsg = msg as AssistantMessage;
+			if (assistantMsg.stopReason === "error" || assistantMsg.stopReason === "aborted") {
+				continue;
+			}
+			const toolCalls = assistantMsg.content.filter((b: any) => b.type === "toolCall") as ToolCall[];
+			if (toolCalls.length > 0) {
+				pendingToolCalls = toolCalls;
+				existingToolResultIds = new Set();
+			}
+			result.push(msg);
+		} else if (msg.role === "toolResult") {
+			existingToolResultIds.add(msg.toolCallId);
+			result.push(msg);
+		} else if (msg.role === "user") {
+			insertSyntheticToolResults();
+			result.push(msg);
+		} else {
+			result.push(msg);
+		}
+	}
+
+	insertSyntheticToolResults();
+	return result;
+}
+
 export function convertMessages(messages: Message[], model: Model<Api>): any[] {
+	// Normalize before serialization: inject synthetic tool_results for orphaned
+	// tool_use blocks, skip aborted/errored assistant turns, etc. Mirrors the
+	// first line of pi-ai's official anthropic.js convertMessages.
+	messages = transformMessages(messages, model);
+
 	const params: any[] = [];
 
 	for (let i = 0; i < messages.length; i++) {
@@ -394,6 +602,21 @@ export function streamVertexClaude(
 		let idleAborted = false;
 		let idleTimeoutMs = Number(process.env.VERTEX_CLAUDE_IDLE_TIMEOUT_MS ?? 120_000);
 
+		// Narrow retry for an intermittent Vertex-side 400 that surfaces as
+		// `messages.N.content.M: \`thinking\` or \`redacted_thinking\` blocks in
+		// the latest assistant message cannot be modified`. The position cited
+		// in the error does not correspond to any structural mismatch in the
+		// outgoing payload — we verified by replaying the exact captured body
+		// via curl, which succeeds. It is a transient server-side validation
+		// hiccup specific to Opus 4.7 extended thinking + tool/agent replays.
+		// See e.g. anthropics/claude-code#52676, #25510, #23317. maxRetries: 0
+		// on the SDK client remains correct for genuine mid-stream failures;
+		// this retry is narrowly scoped to the one error string above, and only
+		// retries before any stream content has been emitted.
+		const thinkingReplayRetryRe = /(`thinking`|`redacted_thinking`)[^]*cannot be modified/;
+		const maxThinkingRetries = Number(process.env.VERTEX_CLAUDE_THINKING_RETRY_MAX ?? 2);
+		let thinkingRetryAttempt = 0;
+
 		try {
 			// Get project and region from environment
 			const projectInfo = resolveProjectId();
@@ -468,9 +691,9 @@ export function streamVertexClaude(
 
 			// Handle thinking/reasoning
 			if (options?.reasoning && model.reasoning) {
-				// Opus 4.7+ uses adaptive thinking with output_config.effort.
+				// Opus 4.7 and 4.8 use adaptive thinking with output_config.effort.
 				//
-				// Opus 4.7 silently changed the default of `thinking.display` from
+				// Opus 4.7+ silently changed the default of `thinking.display` from
 				// "summarized" (Opus 4.6) to "omitted". With "omitted":
 				//   - the API still emits `signature_delta` events (encrypted),
 				//   - but no `thinking_delta` events are streamed,
@@ -482,7 +705,9 @@ export function streamVertexClaude(
 				//   https://github.com/anthropics/claude-agent-sdk-python/issues/831
 				//   https://github.com/anthropics/claude-code/issues/49619
 				// Override via VERTEX_CLAUDE_THINKING_DISPLAY ("summarized" | "omitted").
-				const usesAdaptiveThinking = model.id.startsWith("claude-opus-4-7");
+				// Opus 4.7+ and Claude Fable 5 share always-on adaptive thinking
+				// (output_config.effort); older models use budget_tokens.
+				const usesAdaptiveThinking = /^claude-(opus-4-[78]|fable-5)\b/.test(model.id);
 				if (usesAdaptiveThinking) {
 					const display = process.env.VERTEX_CLAUDE_THINKING_DISPLAY ?? "summarized";
 					(params as any).thinking = { type: "adaptive", display };
@@ -519,8 +744,34 @@ export function streamVertexClaude(
 			// This converts otherwise-indefinite hangs into a clean, actionable error
 			// (see anthropics/claude-code#49619 for the upstream stream-idle bug).
 			idleTimeoutMs = Number(process.env.VERTEX_CLAUDE_IDLE_TIMEOUT_MS ?? 120_000);
-			const idleController = new AbortController();
 			const userSignal = options?.signal;
+
+			type Block = (ThinkingContent | TextContent | (ToolCall & { partialJson: string })) & { index: number };
+
+			// Emit `start` once per call — retries below replay the stream against
+			// Vertex but the downstream consumer should see a single coherent
+			// {start, ...events..., done|error} sequence.
+			stream.push({ type: "start", partial: output });
+
+			// Wrap the stream consume in a narrow retry loop (see comment near
+			// thinkingReplayRetryRe above). Each attempt rebuilds the watchdog and
+			// resets output state so a retry is indistinguishable from a first try.
+			retry: while (true) {
+			if (thinkingRetryAttempt > 0) {
+				// Reset output state so the retry is a clean attempt.
+				output.content.length = 0;
+				output.usage = {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				};
+				output.stopReason = "stop";
+				idleAborted = false;
+			}
+			const idleController = new AbortController();
 			if (userSignal) {
 				if (userSignal.aborted) idleController.abort();
 				else userSignal.addEventListener("abort", () => idleController.abort(), { once: true });
@@ -534,12 +785,10 @@ export function streamVertexClaude(
 				}
 			}, 5_000);
 
-			type Block = (ThinkingContent | TextContent | (ToolCall & { partialJson: string })) & { index: number };
 			const blocks = output.content as Block[];
 
 			try {
 				const anthropicStream = client.messages.stream({ ...params }, { signal: idleController.signal });
-				stream.push({ type: "start", partial: output });
 
 				for await (const event of anthropicStream) {
 					lastEventAt = Date.now();
@@ -642,9 +891,37 @@ export function streamVertexClaude(
 						calculateCost(model, output.usage);
 					}
 				}
+			} catch (innerErr) {
+				// Decide whether this is the narrow retryable case BEFORE the
+				// outer catch sees it. Only retry when:
+				//   - status 400 with the thinking-mutation message,
+				//   - we haven't exceeded VERTEX_CLAUDE_THINKING_RETRY_MAX,
+				//   - the caller hasn't aborted and we didn't idle-abort,
+				//   - no output tokens were emitted (cheap retry).
+				const e = innerErr as any;
+				const innerMsg = innerErr instanceof Error ? innerErr.message : String(innerErr);
+				const innerApiMsg = e?.error?.error?.message ?? e?.error?.message ?? "";
+				const innerStatus = e?.status;
+				const combined = `${innerMsg} ${innerApiMsg}`;
+				if (
+					innerStatus === 400
+					&& thinkingReplayRetryRe.test(combined)
+					&& thinkingRetryAttempt < maxThinkingRetries
+					&& !userSignal?.aborted
+					&& !idleAborted
+					&& output.usage.output === 0
+				) {
+					thinkingRetryAttempt++;
+					await new Promise((r) => setTimeout(r, 250 * thinkingRetryAttempt));
+					continue retry;
+				}
+				throw innerErr;
 			} finally {
 				clearInterval(idleTimer);
 			}
+
+			break; // success — leave the retry loop
+			} // end retry: while
 
 			if (userSignal?.aborted) {
 				throw new Error("Request was aborted");

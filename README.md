@@ -25,7 +25,7 @@ export GOOGLE_CLOUD_PROJECT=your-project-id
 Use the provider:
 
 ```bash
-pi --provider google-vertex-claude --model claude-sonnet-4@20250514
+pi --provider google-vertex-claude --model claude-opus-4-8
 ```
 
 ## Shell Helper
@@ -35,7 +35,7 @@ Add to `~/.bashrc` or `~/.zshrc`:
 ```bash
 piv() {
   GOOGLE_CLOUD_PROJECT=your-project-id \
-  pi --provider google-vertex-claude --model claude-sonnet-4@20250514 "$@"
+  pi --provider google-vertex-claude --model claude-opus-4-8 "$@"
 }
 ```
 
@@ -43,7 +43,10 @@ piv() {
 
 | Model | Context | Output |
 |-------|---------|--------|
-| `claude-opus-4-6` | 200K | 32K |
+| `claude-fable-5` | 1M | 128K |
+| `claude-opus-4-8` | 1M | 128K |
+| `claude-opus-4-7` | 1M | 128K |
+| `claude-opus-4-6` | 1M | 128K |
 | `claude-opus-4-5@20251101` | 200K | 32K |
 | `claude-opus-4-1@20250805` | 200K | 32K |
 | `claude-opus-4@20250514` | 200K | 32K |
