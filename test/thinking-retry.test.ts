@@ -110,6 +110,28 @@ function makeStreamObject(gen: () => AsyncGenerator<any>) {
 	return { [Symbol.asyncIterator]: () => gen() };
 }
 
+// A stream that completes normally but ends with stop_reason "refusal" and no
+// content blocks — the real Anthropic safety-refusal shape (a few tokens, then
+// a refusal message_delta). This is NOT a transport error: the stream succeeds.
+async function* refusalStream(): AsyncGenerator<any> {
+	yield {
+		type: "message_start",
+		message: {
+			usage: {
+				input_tokens: 2,
+				output_tokens: 0,
+				cache_read_input_tokens: 0,
+				cache_creation_input_tokens: 99260,
+			},
+		},
+	};
+	yield {
+		type: "message_delta",
+		delta: { stop_reason: "refusal" },
+		usage: { input_tokens: 2, output_tokens: 4, cache_read_input_tokens: 0, cache_creation_input_tokens: 99260 },
+	};
+}
+
 const MODEL = {
 	id: "claude-opus-4-7",
 	name: "x",
@@ -171,5 +193,24 @@ describe("thinking-mutation retry", () => {
 		const events = await runStream();
 		expect(attemptCount).toBe(1); // no retry attempted
 		expect(events.some((e) => e.type === "error")).toBe(true);
+	});
+});
+
+describe("refusal stop-reason reporting", () => {
+	it("surfaces the raw refusal reason and a plain-language explanation, without retrying", async () => {
+		scriptedAttempts = [() => makeStreamObject(refusalStream)];
+		const events = await runStream();
+		// A refusal is deterministic model behaviour, not transport failure: one
+		// attempt only, surfaced as an error event (mapped StopReason "error").
+		expect(attemptCount).toBe(1);
+		const errorEvent = events.find((e) => e.type === "error");
+		expect(errorEvent).toBeDefined();
+		const message: string = errorEvent.error.errorMessage;
+		// Raw reason preserved for diagnosability.
+		expect(message).toContain("raw=refusal");
+		// Plain-language explanation so a UI reader knows retrying is pointless.
+		expect(message.toLowerCase()).toContain("refused");
+		// Mapped StopReason stays within pi's contract.
+		expect(errorEvent.error.stopReason).toBe("error");
 	});
 });

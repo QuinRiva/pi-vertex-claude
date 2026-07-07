@@ -600,6 +600,9 @@ export function streamVertexClaude(
 
 		// Hoisted so the catch block below can reference them when reporting errors.
 		let idleAborted = false;
+		// Raw API stop_reason (e.g. "refusal") preserved for diagnostics. The mapped
+		// StopReason collapses several distinct reasons to "error", losing the cause.
+		let rawStopReason: string | undefined;
 		let idleTimeoutMs = Number(process.env.VERTEX_CLAUDE_IDLE_TIMEOUT_MS ?? 120_000);
 
 		// Narrow retry for an intermittent Vertex-side 400 that surfaces as
@@ -769,6 +772,7 @@ export function streamVertexClaude(
 					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 				};
 				output.stopReason = "stop";
+				rawStopReason = undefined;
 				idleAborted = false;
 			}
 			const idleController = new AbortController();
@@ -871,7 +875,8 @@ export function streamVertexClaude(
 						}
 					} else if (event.type === "message_delta") {
 						if ((event.delta as any).stop_reason) {
-							output.stopReason = mapStopReason((event.delta as any).stop_reason);
+							rawStopReason = (event.delta as any).stop_reason;
+							output.stopReason = mapStopReason(rawStopReason!);
 						}
 						// Update usage from message_delta
 						if ((event.usage as any).input_tokens != null) {
@@ -936,8 +941,17 @@ export function streamVertexClaude(
 						(last.type === "thinking" ? `(${(last.thinking ?? "").length} chars)` : "") +
 						(last.type === "toolCall" ? `(${last.name})` : "")
 					: "no content emitted";
+				// A `refusal` raw reason is a deterministic Anthropic safety refusal —
+				// the stream completed normally, the model just declined. Say so plainly
+				// so a user seeing this in the UI knows retrying the same context is
+				// pointless (vs. a transport error, which is worth a retry).
+				const rawInfo = rawStopReason ? ` (raw=${rawStopReason})` : "";
+				const refusalInfo =
+					rawStopReason === "refusal"
+						? "the model refused to respond (Anthropic safety refusal); retrying the same context will not help. "
+						: "";
 				throw new Error(
-					`Vertex stream ended with stopReason=${output.stopReason}; ` +
+					`Vertex stream ended with stopReason=${output.stopReason}${rawInfo}; ${refusalInfo}` +
 						`tokens=${u.totalTokens} (in=${u.input}, out=${u.output}, cacheRead=${u.cacheRead}, cacheWrite=${u.cacheWrite}); ` +
 						`${lastInfo}`,
 				);

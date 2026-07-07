@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.5-quinriva.6] - 2026-07-07
+
+### Changed
+
+- Surface the raw API `stop_reason` in stream-error reporting. `mapStopReason`
+  collapses several distinct reasons to the `"error"` StopReason, which made a
+  deterministic model refusal indistinguishable from a transport failure
+  (`Vertex stream ended with stopReason=error; … no content emitted`). The
+  thrown error / `errorMessage` now preserves the raw reason
+  (`stopReason=error (raw=refusal); …`), and for `refusal` specifically adds a
+  plain-language note that the model refused (Anthropic safety refusal) so a
+  user seeing it in the UI knows retrying the same context will not help. The
+  mapped `StopReason` contract is unchanged. Unknown stop reasons still surface
+  their raw value via `mapStopReason`'s `Unhandled stop reason: X` throw, which
+  propagates into `errorMessage`. Reporting-only change — no behavioural change
+  to streaming, retries, or `transformMessages`.
+
 ## [0.1.5-quinriva.5] - 2026-07-06
 
 ### Fixed
