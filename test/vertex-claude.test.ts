@@ -160,6 +160,52 @@ describe("vertex-claude helpers", () => {
 		expect(flat).not.toContain("toolu_aborted");
 	});
 
+	it("sanitises a cross-provider tool_use id (codex→vertex) and remaps its tool_result", () => {
+		// A tool-call id minted by a non-Anthropic provider (e.g. codex) can
+		// contain characters outside Anthropic's `^[a-zA-Z0-9_-]+$`. Replaying that
+		// history to Vertex is rejected with
+		// `messages.N.content.M.tool_use.id: String should match pattern ...`.
+		// The id must be sanitised on the tool_use AND the matching tool_result.
+		const model = {
+			id: "claude-opus-4-8",
+			name: "Test",
+			api: "vertex-claude-api",
+			provider: "google-vertex-claude",
+			reasoning: true,
+			input: ["text", "image"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 1000,
+			maxTokens: 100,
+		} as const;
+
+		const badId = "call_abc|123:xyz"; // codex-shaped id with illegal chars
+		const messages = [
+			{ role: "user", content: "start" },
+			{
+				role: "assistant",
+				// Minted by a DIFFERENT provider than the vertex call being made.
+				provider: "openai-codex",
+				api: "openai-responses",
+				model: "gpt-5.4",
+				content: [{ type: "toolCall", id: badId, name: "bash", arguments: {} }],
+			},
+			{ role: "toolResult", toolCallId: badId, toolName: "bash", content: [{ type: "text", text: "ok" }] },
+			{ role: "user", content: "next" },
+		];
+
+		const params = convertMessages(messages as any, model as any);
+		const flat = JSON.stringify(params);
+		// The illegal id must not survive anywhere in the outgoing payload.
+		expect(flat).not.toContain(badId);
+		const toolUse = params.find((p) => p.role === "assistant").content.find((b: any) => b.type === "tool_use");
+		const toolResult = params.find(
+			(p) => p.role === "user" && Array.isArray(p.content) && p.content.some((b: any) => b.type === "tool_result"),
+		).content.find((b: any) => b.type === "tool_result");
+		// Sanitised id matches Anthropic's pattern and is identical on both sides.
+		expect(toolUse.id).toMatch(/^[a-zA-Z0-9_-]+$/);
+		expect(toolResult.tool_use_id).toBe(toolUse.id);
+	});
+
 	it("downgrades a cross-provider thinking block to plain text and drops the signature", () => {
 		// The reported crash: a thread runs on first-party Anthropic (minting
 		// thinking blocks whose signatures validate only against that backend),

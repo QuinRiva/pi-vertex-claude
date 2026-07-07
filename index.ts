@@ -421,7 +421,16 @@ export function convertMessages(messages: Message[], model: Model<Api>): any[] {
 	// Normalize before serialization: inject synthetic tool_results for orphaned
 	// tool_use blocks, skip aborted/errored assistant turns, etc. Mirrors the
 	// first line of pi-ai's official anthropic.js convertMessages.
-	messages = transformMessages(messages, model);
+	//
+	// Cross-provider tool_use ids: a tool-call id minted by a non-Anthropic
+	// provider (e.g. codex/OpenAI) can contain characters outside Anthropic's
+	// `^[a-zA-Z0-9_-]+$`, so replaying that history to Vertex is rejected with
+	// `tool_use.id: String should match pattern ...`. transformMessages applies
+	// this only to cross-provider (`!isSameModel`) turns and remaps the matching
+	// tool_result ids to keep call/result pairing intact.
+	const sanitizeToolCallId = (id: string) =>
+		/^[a-zA-Z0-9_-]+$/.test(id) ? id : id.replace(/[^a-zA-Z0-9_-]/g, "_");
+	messages = transformMessages(messages, model, sanitizeToolCallId);
 
 	const params: any[] = [];
 

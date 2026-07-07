@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.5-quinriva.7] - 2026-07-07
+
+### Fixed
+
+- Cross-provider `tool_use.id` rejection on Vertex replay. A tool-call id minted
+  by a non-Anthropic provider (e.g. codex/OpenAI) can contain characters outside
+  Anthropic's `^[a-zA-Z0-9_-]+$`; replaying that history to Vertex was rejected
+  with `messages.N.content.M.tool_use.id: String should match pattern ...`
+  (`blocks=0`, no content). This is the tool-id sibling of the thinking-signature
+  crash — same root family: history minted under one provider replayed to an
+  Anthropic-shaped provider. `transformMessages` already carried an unused
+  `normalizeToolCallId` hook that rewrites offending ids and remaps the matching
+  `tool_result` ids to keep call/result pairing intact; `convertMessages` now
+  passes a sanitiser through it. Applied only to cross-provider (`!isSameModel`)
+  turns, so same-backend ids (already Anthropic-shaped) are untouched.
+
 ## [0.1.5-quinriva.6] - 2026-07-07
 
 ### Changed
